@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Session deleter",
+    "description": "Adds a “Delete session” action to the session context menu whose dialog offers moving to a recoverable trash or deleting permanently, plus a Trash page in the sidebar panel list to view, restore, or permanently delete trashed sessions. Deletion removes the session from its workspace, clears its archive and pin state, and drops the projection cache; a running session is stopped and hidden first, and its files are handled the next time DSH starts. Trash entries are kept for 30 days by default. Supports the default JSONL session storage only, not the SQLite backend.",
+    "detail": "docs/DETAIL.md"
+  }
+}

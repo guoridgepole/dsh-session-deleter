@@ -1,0 +1,7 @@
+# Bundle patch layer: one Host row. `config` accepts `trashRetentionDays`
+# (days a trash entry survives; 0 keeps trash forever) and `cascadeSubagents`
+# (also delete the session's subagent child sessions).
+- insert:
+    - id: session-deleter
+      name: dsh-session-deleter
+      config: {}
