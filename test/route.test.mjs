@@ -24,6 +24,8 @@ function fakeContext(sessionIds) {
       archivedSessionIds: [],
       pinnedSessionIds: [],
       list: () => [],
+      get: () => undefined,
+      resolveBySession: () => undefined,
       async unarchiveSession() {},
       async unpinSession() {},
     },
@@ -39,6 +41,12 @@ function fakeContext(sessionIds) {
   }
   return { ctx, routes }
 }
+
+test('package declares the target DSH version range', async () => {
+  const pkg = JSON.parse(await fs.readFile(new URL('../package.json', import.meta.url), 'utf8'))
+  assert.equal(pkg.version, '0.2.0')
+  assert.equal(pkg.engines.dsh, '^0.4.0-rc.2')
+})
 
 async function call(routes, path, body) {
   const route = routes.get(path)

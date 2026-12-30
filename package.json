@@ -1,12 +1,12 @@
 {
   "name": "dsh-session-deleter",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "description": "Delete DSH sessions from the session context menu: move a session to a recoverable trash or remove it permanently.",
   "license": "MIT",
   "type": "module",
   "engines": {
-    "dsh": "^0.3.0-rc.3"
+    "dsh": "^0.4.0-rc.2"
   },
   "exports": {
     ".": "./index.js",

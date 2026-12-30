@@ -40,7 +40,7 @@ async function makeSession(root, { id, cwd = '/home/user/project', noCwd = false
 }
 
 /** A fake DSH context exposing only what the deleter touches. */
-function fakeContext(sessions, { live = [], activity = {} } = {}) {
+function fakeContext(sessions, { live = [], activity = {}, workspaces: workspaceInputs } = {}) {
   const byId = new Map(sessions.map((entry) => [entry.header.id, entry]))
   const onDisk = async (snapshot) => {
     if (snapshot?.location === undefined) return true
@@ -52,17 +52,35 @@ function fakeContext(sessions, { live = [], activity = {} } = {}) {
     }
   }
   const projcache = new Set(sessions.map((entry) => entry.header.id))
-  const calls = { stop: [], archived: [] }
-  const workspaces = [{ id: 'ws-1', path: '/home/user/project', sessionIds: sessions.filter((s) => s.header.cwd === '/home/user/project').map((s) => s.header.id) }]
+  const calls = { stop: [], archived: [], stopRequests: [] }
+  const seeds = workspaceInputs ?? [{
+    id: 'ws-1',
+    path: '/home/user/project',
+    sessionIds: sessions.filter((s) => s.header.cwd === '/home/user/project').map((s) => s.header.id),
+  }]
+  const workspaces = seeds.map((workspace) => ({
+    defaultEnvironmentId: `${workspace.id}-env`,
+    path: '/home/user/project',
+    ...workspace,
+    sessionIds: [...(workspace.sessionIds ?? [])],
+  }))
+  let workspaceSeq = workspaces.length
   const state = { archivedSessionIds: [], pinnedSessionIds: [] }
   const liveSet = new Set(live)
   const registry = {
     get archivedSessionIds() { return state.archivedSessionIds },
     get pinnedSessionIds() { return state.pinnedSessionIds },
     list: () => workspaces,
+    get: (id) => workspaces.find((workspace) => workspace.id === id),
+    resolveBySession: (id) => workspaces.find((workspace) => workspace.sessionIds.includes(id)),
     resolveByPath: async (cwd) => workspaces.find((w) => w.path === cwd),
     create: async (cwd) => {
-      const created = { id: `ws-${workspaces.length + 1}`, path: cwd, sessionIds: [] }
+      let id
+      do { id = `ws-${++workspaceSeq}` } while (workspaces.some((workspace) => workspace.id === id))
+      const created = { id, path: cwd, sessionIds: [], defaultEnvironmentId: `${id}-env` }
+      created.attachSession = async (sessionId) => {
+        if (!created.sessionIds.includes(sessionId)) created.sessionIds.unshift(sessionId)
+      }
       created.detachSession = async (id) => { created.sessionIds = created.sessionIds.filter((x) => x !== id) }
       workspaces.push(created)
       return created
@@ -74,7 +92,10 @@ function fakeContext(sessions, { live = [], activity = {} } = {}) {
       calls.archived.push(id)
       state.archivedSessionIds.push(id)
       state.pinnedSessionIds = state.pinnedSessionIds.filter((x) => x !== id)
-      if (options?.stopActivity === true) calls.stop.push(id)
+      if (options?.stopActivity === true) {
+        calls.stop.push(id)
+        calls.stopRequests.push({ sessionIds: [id] })
+      }
     },
   }
   for (const workspace of workspaces) {
@@ -103,7 +124,11 @@ function fakeContext(sessions, { live = [], activity = {} } = {}) {
       get: (name) => (name === 'session_projcache' ? { table: () => ({ delete: async (id) => projcache.delete(id) }) } : undefined),
     },
     waterfall: async (_name, { sessionId }, fallback) => (activity[sessionId] ?? fallback()),
-    parallel: async (_name, { sessionId }) => { calls.stop.push(`direct:${sessionId}`) },
+    parallel: async (name, request) => {
+      if (name !== 'workspace/session-stop') return
+      calls.stopRequests.push(request)
+      for (const sessionId of request.sessionIds ?? []) calls.stop.push(`direct:${sessionId}`)
+    },
   }
   return { ctx, state, workspaces, projcache, calls, liveSet }
 }
@@ -222,6 +247,56 @@ test('a resident session is hidden, recorded as pending, and removed by the next
   assert.equal((await stores.listTrash()).length, 1)
 })
 
+test('stopping an already archived resident session uses the sessionIds payload', async (t) => {
+  const { root, deleter } = await harness(t)
+  const a = await makeSession(root, { id: 'session-a' })
+  const fake = fakeContext([a], { live: ['session-a'] })
+  fake.state.archivedSessionIds.push('session-a')
+
+  const result = await deleter(fake.ctx).deleteSession({
+    sessionId: 'session-a',
+    mode: 'trash',
+    stopActivity: true,
+  })
+  assert.equal(result.status, 'deferred')
+  assert.deepEqual(fake.calls.stopRequests, [{ sessionIds: ['session-a'] }])
+  assert.ok(fake.calls.stopRequests.every((request) => !('sessionId' in request)))
+})
+
+test('a deferred deletion keeps its workspace id through the sweep and restores there', async (t) => {
+  const { root, stores, deleter } = await harness(t)
+  const a = await makeSession(root, { id: 'session-a' })
+  const original = fakeContext([a], {
+    live: ['session-a'],
+    workspaces: [
+      { id: 'ws-1', path: '/home/user/project', sessionIds: [] },
+      { id: 'ws-2', path: '/home/user/project', sessionIds: ['session-a'] },
+    ],
+  })
+
+  const result = await deleter(original.ctx).deleteSession({ sessionId: 'session-a', mode: 'trash' })
+  assert.equal(result.status, 'deferred')
+  assert.deepEqual((await stores.listPending()).map((record) => [record.sessionId, record.workspaceId]), [
+    ['session-a', 'ws-2'],
+  ])
+
+  const restarted = fakeContext([a], {
+    workspaces: [
+      { id: 'ws-1', path: '/home/user/project', sessionIds: [] },
+      { id: 'ws-2', path: '/home/user/project', sessionIds: [] },
+    ],
+  })
+  await deleter(restarted.ctx).start()
+  const [entry] = await stores.listTrash()
+  const meta = JSON.parse(await fs.readFile(path.join(entry.dir, '.session-deleter.json'), 'utf8'))
+  assert.equal(meta.workspaceId, 'ws-2')
+
+  const [listed] = await deleter(restarted.ctx).listTrashEntries()
+  const restored = await deleter(restarted.ctx).restoreFromTrash(listed.id)
+  assert.equal(restored.workspaceId, 'ws-2')
+  assert.deepEqual(restarted.workspaces[1].sessionIds, ['session-a'])
+})
+
 test('running work refuses deletion until the caller asks to stop it', async (t) => {
   const { root, deleter } = await harness(t)
   const a = await makeSession(root, { id: 'session-a' })
@@ -332,6 +407,80 @@ test('trash entries can be listed, restored, and purged', async (t) => {
   const all = await deleter(fake.ctx).purgeTrashEntry()
   assert.equal(all.removed, 1)
   assert.equal((await stores.listTrash()).length, 0)
+})
+
+test('restore prefers the recorded workspace when several share a directory', async (t) => {
+  const { root, stores, deleter } = await harness(t)
+  const a = await makeSession(root, { id: 'session-a' })
+  const fake = fakeContext([a], {
+    workspaces: [
+      { id: 'ws-1', path: '/home/user/project', sessionIds: [] },
+      { id: 'ws-2', path: '/home/user/project', sessionIds: ['session-a'] },
+    ],
+  })
+
+  await deleter(fake.ctx).deleteSession({ sessionId: 'session-a', mode: 'trash' })
+  const [entry] = await stores.listTrash()
+  const meta = JSON.parse(await fs.readFile(path.join(entry.dir, '.session-deleter.json'), 'utf8'))
+  assert.equal(meta.workspaceId, 'ws-2')
+
+  const [listed] = await deleter(fake.ctx).listTrashEntries()
+  const restored = await deleter(fake.ctx).restoreFromTrash(listed.id)
+  assert.equal(restored.workspaceId, 'ws-2')
+  assert.deepEqual(fake.workspaces[0].sessionIds, [])
+  assert.deepEqual(fake.workspaces[1].sessionIds, ['session-a'])
+})
+
+test('restore falls back to directory lookup for legacy entries or a deleted workspace', async (t) => {
+  const { root, stores, deleter } = await harness(t)
+  const legacy = await makeSession(root, { id: 'session-legacy' })
+  const originalDir = path.dirname(legacy.snapshot.location.path)
+  const entry = await stores.moveToTrash(originalDir, 'session-legacy')
+  await stores.writeTrashMeta(entry, {
+    sessionId: 'session-legacy',
+    originalDir,
+    title: 'legacy',
+    cwd: legacy.header.cwd,
+  })
+  const legacyFake = fakeContext([legacy], {
+    workspaces: [{ id: 'ws-1', path: '/home/user/project', sessionIds: [] }],
+  })
+  const restoredLegacy = await deleter(legacyFake.ctx).restoreFromTrash(path.basename(entry))
+  assert.equal(restoredLegacy.workspaceId, 'ws-1')
+  assert.deepEqual(legacyFake.workspaces[0].sessionIds, ['session-legacy'])
+
+  const b = await makeSession(root, { id: 'session-b' })
+  const ownerFake = fakeContext([b], {
+    workspaces: [{ id: 'ws-2', path: '/home/user/project', sessionIds: ['session-b'] }],
+  })
+  await deleter(ownerFake.ctx).deleteSession({ sessionId: 'session-b', mode: 'trash' })
+  const fallbackFake = fakeContext([b], {
+    workspaces: [{ id: 'ws-1', path: '/home/user/project', sessionIds: [] }],
+  })
+  const bEntry = (await deleter(fallbackFake.ctx).listTrashEntries()).find((row) => row.sessionId === 'session-b')
+  const restoredB = await deleter(fallbackFake.ctx).restoreFromTrash(bEntry.id)
+  assert.equal(restoredB.workspaceId, 'ws-1')
+  assert.deepEqual(fallbackFake.workspaces[0].sessionIds, ['session-b'])
+})
+
+test('restore creates a workspace when neither the recorded workspace nor its directory exists', async (t) => {
+  const { root, stores, deleter } = await harness(t)
+  const c = await makeSession(root, { id: 'session-c', cwd: '/home/user/other' })
+  const ownerFake = fakeContext([c], {
+    workspaces: [{ id: 'ws-gone', path: '/home/user/other', sessionIds: ['session-c'] }],
+  })
+  await deleter(ownerFake.ctx).deleteSession({ sessionId: 'session-c', mode: 'trash' })
+  const [entry] = await stores.listTrash()
+  const meta = JSON.parse(await fs.readFile(path.join(entry.dir, '.session-deleter.json'), 'utf8'))
+  assert.equal(meta.workspaceId, 'ws-gone')
+
+  const freshFake = fakeContext([c], { workspaces: [] })
+  const [listed] = await deleter(freshFake.ctx).listTrashEntries()
+  const restored = await deleter(freshFake.ctx).restoreFromTrash(listed.id)
+  assert.ok(restored.workspaceId)
+  assert.equal(freshFake.workspaces.length, 1)
+  assert.equal(freshFake.workspaces[0].path, '/home/user/other')
+  assert.deepEqual(freshFake.workspaces[0].sessionIds, ['session-c'])
 })
 
 test('trash entries expire after the retention window', async (t) => {
